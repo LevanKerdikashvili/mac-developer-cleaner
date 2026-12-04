@@ -1,133 +1,367 @@
-#!/usr/bin/env bash
-# Mac Developer Cleaner - interactive cleanup of macOS developer caches.
-# Copyright (c) 2026 Levan Kerdikashvili
-set -u
 
-DRY_RUN=0
-if [[ "${1:-}" == "--dry-run" ]]; then
-  DRY_RUN=1
-elif [[ $# -ne 0 ]]; then
-  printf 'Usage: %s [--dry-run]\n' "$0"
-  exit 2
+#!/bin/bash
+
+# Mac Mobile Automation Safe Cleaner
+# Cleans regenerable caches without deleting emulator devices,
+# SDKs, runtimes, runner configuration or user-data images.
+
+set -euo pipefail
+shopt -s nullglob
+
+DRY_RUN=false
+LOG_RETENTION_DAYS=14
+RUNNER_DIR="$HOME/actions-runner"
+
+ANDROID_ROOT="$HOME/.android"
+ANDROID_AVD="$ANDROID_ROOT/avd"
+ANDROID_SDK="$HOME/Library/Android/sdk"
+
+IOS_ROOT="$HOME/Library/Developer/CoreSimulator"
+XCODE_ROOT="$HOME/Library/Developer/Xcode"
+
+TARGETS=()
+TOTAL_KB=0
+
+case "${1:-}" in
+    --dry-run)
+        DRY_RUN=true
+        ;;
+    "")
+        ;;
+    *)
+        echo "Usage: $0 [--dry-run]"
+        exit 2
+        ;;
+esac
+
+# Formatting
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+RED='\033[0;31m'
+NC='\033[0m'
+
+section() {
+    printf "\n${GREEN}=== %s ===${NC}\n" "$1"
+}
+
+format_size() {
+    awk -v kb="$1" 'BEGIN {
+        if (kb >= 1048576)
+            printf "%.2f GB", kb / 1048576;
+        else if (kb >= 1024)
+            printf "%.2f MB", kb / 1024;
+        else
+            printf "%d KB", kb;
+    }'
+}
+
+# Prevent cleanup through symbolic links.
+safe_path() {
+    local path="$1"
+
+    [[ "$path" == "$HOME/"* ]] || return 1
+
+    while [[ "$path" != "$HOME" ]]; do
+        [[ ! -L "$path" ]] || return 1
+        path=$(dirname "$path")
+    done
+
+    return 0
+}
+
+# Check for active automation processes.
+check_processes() {
+    local blocked=false
+
+    if pgrep -f '[R]unner.Listener|[R]unner.Worker|[R]unnerService.js' \
+        >/dev/null 2>&1; then
+        echo "GitHub Actions Runner is running."
+        blocked=true
+    fi
+
+    if pgrep -f '[q]emu-system|[/]emulator( |$)|[e]mulator -avd|[e]mulator @' \
+        >/dev/null 2>&1; then
+        echo "Android Emulator is running."
+        blocked=true
+    fi
+
+    if pgrep -f '[x]codebuild|[X]code.app/Contents/MacOS/Xcode' \
+        >/dev/null 2>&1; then
+        echo "Xcode or xcodebuild is running."
+        blocked=true
+    fi
+
+    if pgrep -f '[a]ppium' >/dev/null 2>&1; then
+        echo "Appium appears to be running."
+        blocked=true
+    fi
+
+    if pgrep -f '[G]oogle Chrome.app' >/dev/null 2>&1; then
+        echo "Google Chrome is running."
+        blocked=true
+    fi
+
+    if pgrep -f '[H]omebrew|[b]rew (install|upgrade|cleanup)' \
+        >/dev/null 2>&1; then
+        echo "Homebrew operation is running."
+        blocked=true
+    fi
+
+    if command -v xcrun >/dev/null 2>&1; then
+        local devices
+
+        if devices=$(xcrun simctl list devices booted 2>/dev/null); then
+            if grep -q '(Booted)' <<< "$devices"; then
+                echo "iOS Simulator is booted."
+                blocked=true
+            fi
+        else
+            echo "Unable to verify iOS Simulator state."
+            blocked=true
+        fi
+    fi
+
+    if [[ "$blocked" == true ]]; then
+        printf "${RED}Close active processes before cleanup.${NC}\n"
+        return 1
+    fi
+}
+
+# Register a cleanup candidate.
+add_target() {
+    local path="$1"
+    local size
+
+    [[ -e "$path" ]] || return 0
+
+    if ! safe_path "$path"; then
+        printf "${YELLOW}SKIPPED: Unsafe path: %s${NC}\n" "$path"
+        return 0
+    fi
+
+    if ! size=$(du -sk "$path" 2>/dev/null | awk '{print $1}'); then
+        return 0
+    fi
+
+    [[ "$size" =~ ^[0-9]+$ ]] || return 0
+
+    TARGETS+=("$path")
+    TOTAL_KB=$((TOTAL_KB + size))
+
+    printf "%12s  %s\n" "$(format_size "$size")" "$path"
+}
+
+# Register directory contents, preserving the parent directory.
+add_contents() {
+    local dir="$1"
+
+    [[ -d "$dir" ]] || return 0
+    safe_path "$dir" || return 0
+
+    local item
+
+    for item in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+        add_target "$item"
+    done
+}
+
+# Register old log files only.
+add_old_logs() {
+    local dir="$1"
+
+    [[ -d "$dir" ]] || return 0
+    safe_path "$dir" || return 0
+
+    while IFS= read -r -d '' file; do
+        add_target "$file"
+    done < <(
+        find "$dir" \
+            -type f \
+            -name "*.log" \
+            -mtime +"$LOG_RETENTION_DAYS" \
+            -print0
+    )
+}
+
+disk_available() {
+    df -k "$HOME" | awk 'END {print $4}'
+}
+
+echo "=========================================="
+echo "   MAC MOBILE AUTOMATION SAFE CLEANER"
+echo "=========================================="
+
+if [[ "$DRY_RUN" == true ]]; then
+    echo "Mode: DRY RUN - nothing will be deleted"
+else
+    echo "Mode: SAFE CLEANUP"
+    check_processes
 fi
 
-if [[ "$(uname -s)" != "Darwin" ]]; then
-  echo "macOS is required." >&2
-  exit 1
-fi
+# Android emulator caches.
+section "Android Emulator Cache"
 
-size_kb() {
-  if [[ -e "$1" && ! -L "$1" ]]; then
-    du -sk "$1" 2>/dev/null | awk '{print $1+0}'
-  else
-    echo 0
-  fi
-}
-human_kb() {
-  awk -v k="$1" 'BEGIN { if (k >= 1048576) printf "%.2f GiB", k/1048576; else if (k >= 1024) printf "%.1f MiB", k/1024; else printf "%d KiB", k }'
-}
-sum_size() {
-  local total=0 path current
-  for path in "$@"; do
-    current=$(size_kb "$path")
-    total=$((total + current))
-  done
-  echo "$total"
-}
-confirm() {
-  local response
-  printf "Clean this stage? [y/N]: "
-  IFS= read -r response || return 1
-  [[ "$response" == "y" || "$response" == "Y" || "$response" == "yes" || "$response" == "YES" ]]
-}
+for avd in "$ANDROID_AVD"/*.avd; do
+    [[ -d "$avd" ]] || continue
+    safe_path "$avd" || continue
 
-snapshots=()
-cache_images=()
-for avd in "$HOME"/.android/avd/*.avd; do
-  [[ -d "$avd" && ! -L "$avd" ]] || continue
-  [[ -d "$avd/snapshots" && ! -L "$avd/snapshots" ]] && snapshots+=("$avd/snapshots")
-  [[ -f "$avd/cache.img" && ! -L "$avd/cache.img" ]] && cache_images+=("$avd/cache.img")
+    add_target "$avd/snapshots"
+    add_target "$avd/cache.img"
+    add_target "$avd/cache.img.qcow2"
 done
 
-ios_cache=("$HOME/Library/Developer/CoreSimulator/Caches")
-xcode_data=("$HOME/Library/Developer/Xcode/DerivedData")
-gradle_cache=("$HOME/.gradle/caches")
-maven_repo=("$HOME/.m2/repository")
-npm_cache=("$HOME/.npm/_cacache")
+# Android download and temporary caches.
+section "Android SDK Download Cache"
 
-android_busy=0
-ios_busy=0
-if pgrep -f '[q]emu-system|[e]mulator.*-avd|[e]mulator.*@' >/dev/null 2>&1; then android_busy=1; fi
-if command -v xcrun >/dev/null 2>&1; then
-  if ! booted=$(xcrun simctl list devices booted 2>/dev/null); then
-    ios_busy=1
-  elif printf '%s\n' "$booted" | grep -q '(Booted)'; then
-    ios_busy=1
-  fi
+add_contents "$ANDROID_ROOT/cache"
+add_contents "$ANDROID_SDK/.temp"
+
+# Apple simulator caches.
+section "iOS Simulator Cache"
+
+add_contents "$IOS_ROOT/Caches"
+
+# Old simulator logs.
+section "iOS Simulator Logs"
+
+add_old_logs "$HOME/Library/Logs/CoreSimulator"
+
+# Xcode build caches.
+section "Xcode Build Cache"
+
+add_contents "$XCODE_ROOT/DerivedData"
+add_contents "$HOME/Library/Caches/com.apple.dt.Xcode"
+
+# GitHub Actions caches.
+section "GitHub Actions Runner Cache"
+
+if [[ -f "$RUNNER_DIR/.runner" ]]; then
+    if safe_path "$RUNNER_DIR"; then
+        add_contents "$RUNNER_DIR/_work/_actions"
+        add_contents "$RUNNER_DIR/_work/_temp"
+
+        section "GitHub Runner Old Logs"
+
+        add_old_logs "$RUNNER_DIR/_diag"
+    fi
+else
+    echo "Runner configuration not found. Skipping."
 fi
 
-s1=$(sum_size "${snapshots[@]}")
-s2=$(sum_size "${cache_images[@]}")
-s3=$(sum_size "${ios_cache[@]}")
-s4=$(sum_size "${xcode_data[@]}")
-s5=$(sum_size "${gradle_cache[@]}")
-s6=$(sum_size "${maven_repo[@]}")
-s7=$(sum_size "${npm_cache[@]}")
-if [[ $android_busy -eq 1 ]]; then s1=0; s2=0; fi
-if [[ $ios_busy -eq 1 ]]; then s3=0; fi
-if ! command -v npm >/dev/null 2>&1; then s7=0; fi
+# Browser caches.
+section "Google Chrome Cache"
 
-potential=$((s1+s2+s3+s4+s5+s6+s7))
-approved=0
-failures=0
+add_contents "$HOME/Library/Caches/Google/Chrome"
 
-printf '\nMac Developer Cleaner%s\n' "$([[ $DRY_RUN -eq 1 ]] && echo ' (DRY RUN)' || true)"
-echo "Stop builds and close development tools before cleaning."
-echo "Every stage is optional. Default answer is No."
-printf "Estimated eligible cleanup: %s\n" "$(human_kb "$potential")"
-printf "Android emulator running: %s | iOS simulator booted or unknown: %s\n" "$android_busy" "$ios_busy"
-echo "Sizes are estimates; actual free space may differ on APFS."
+# Homebrew download cache only.
+# Do not remove installed formulae or old tool versions.
+section "Homebrew Download Cache"
 
-stage() {
-  local title="$1" details="$2" estimate="$3" mode="$4" path
-  shift 4
-  printf '\n%s\n%s\n' "$title" "$details"
-  printf 'Estimated size: %s\n' "$(human_kb "$estimate")"
-  if [[ "$estimate" -eq 0 ]]; then
-    echo "Skipped - no eligible data or device is active."
-    return
-  fi
-  for path in "$@"; do
-    [[ -e "$path" && ! -L "$path" ]] && printf '  %s (%s)\n' "$path" "$(human_kb "$(size_kb "$path")")"
-  done
-  if ! confirm; then echo "Skipped."; return; fi
-  approved=$((approved + estimate))
-  if [[ $DRY_RUN -eq 1 ]]; then echo "Preview only - nothing deleted."; return; fi
-  if [[ "$mode" == "npm" ]]; then
-    if npm cache clean --force; then echo "npm cache cleaned."; else failures=$((failures+1)); echo "npm cleanup failed." >&2; fi
-  else
-    for path in "$@"; do
-      [[ -e "$path" && ! -L "$path" ]] || continue
-      if rm -rf -- "$path"; then printf 'Removed: %s\n' "$path"
-      else failures=$((failures+1)); printf 'FAILED: %s\n' "$path" >&2; fi
-    done
-  fi
-}
+add_contents "$HOME/Library/Caches/Homebrew/downloads"
 
-stage "1. Android snapshots" "Removes saved Quick Boot states, not AVDs or user data." "$s1" files "${snapshots[@]}"
-stage "2. Android cache images" "Removes cache.img files, not emulator definitions." "$s2" files "${cache_images[@]}"
-stage "3. iOS Simulator cache" "Keeps simulator devices, installed apps, data and runtimes." "$s3" files "${ios_cache[@]}"
-stage "4. Xcode DerivedData" "Generated build files and indexes will regenerate." "$s4" files "${xcode_data[@]}"
-stage "5. Gradle cache" "Dependencies and transforms may be downloaded again." "$s5" files "${gradle_cache[@]}"
-stage "6. Maven local repository" "CAUTION: Locally installed and private artifacts might be unrecoverable." "$s6" files "${maven_repo[@]}"
-stage "7. npm cache" "Runs npm cache clean --force." "$s7" npm "${npm_cache[@]}"
+# Node native build cache.
+section "Node-gyp Cache"
 
-printf '\n=========== SUMMARY ===========\n'
-printf 'Potential eligible cleanup: %s\n' "$(human_kb "$potential")"
-printf 'Approved stages estimate: %s\n' "$(human_kb "$approved")"
-printf 'Failed operations: %d\n' "$failures"
-echo "Free disk space now:"
-df -h / | tail -1
-if [[ $DRY_RUN -eq 1 ]]; then echo "Dry run complete - nothing was deleted."; fi
-echo "Emulator snapshots may be recreated by Quick Boot."
-[[ "$failures" -eq 0 ]]
+add_contents "$HOME/Library/Caches/node-gyp"
+
+# General storage report.
+section "Large Directories - Information Only"
+
+for dir in \
+    "$ANDROID_ROOT" \
+    "$ANDROID_SDK/system-images" \
+    "$IOS_ROOT/Devices" \
+    "$XCODE_ROOT" \
+    "$RUNNER_DIR" \
+    "$HOME/.m2/repository" \
+    "$HOME/.gradle" \
+    "$HOME/.appium" \
+    "$HOME/Downloads" \
+    "$HOME/.Trash"
+do
+    if [[ -d "$dir" ]]; then
+        du -sh "$dir" 2>/dev/null || true
+    fi
+done
+
+# Summary.
+section "Cleanup Summary"
+
+echo "Cleanup candidates: ${#TARGETS[@]}"
+echo "Estimated cleanup size: $(format_size "$TOTAL_KB")"
+echo "Available disk space: $(format_size "$(disk_available)")"
+
+if [[ "$DRY_RUN" == true ]]; then
+    echo ""
+    echo "Dry run completed. Nothing was deleted."
+    exit 0
+fi
+
+if [[ ${#TARGETS[@]} -eq 0 ]]; then
+    echo "Nothing to clean."
+    exit 0
+fi
+
+echo ""
+echo "IMPORTANT:"
+echo "- Android saved snapshots will be removed."
+echo "- Android may require a full cold boot."
+echo "- Xcode/WDA may need to rebuild."
+echo "- GitHub Actions will be downloaded again."
+echo "- Emulator devices and user-data images are preserved."
+echo ""
+
+read -r -p "Proceed with cleanup? [y/N]: " CONFIRM
+
+if [[ "$CONFIRM" != "y" && "$CONFIRM" != "Y" ]]; then
+    echo "Cleanup cancelled."
+    exit 0
+fi
+
+# Recheck processes before deleting anything.
+check_processes
+
+BEFORE_KB=$(disk_available)
+REMOVED=0
+FAILED=0
+
+section "Cleaning"
+
+for path in "${TARGETS[@]}"; do
+    [[ -e "$path" ]] || continue
+
+    if ! safe_path "$path"; then
+        echo "SKIPPED: Unsafe path: $path"
+        continue
+    fi
+
+    if rm -rf -- "$path"; then
+        echo "Removed: $path"
+        REMOVED=$((REMOVED + 1))
+    else
+        echo "FAILED: $path"
+        FAILED=$((FAILED + 1))
+    fi
+done
+
+AFTER_KB=$(disk_available)
+FREED_KB=$((AFTER_KB - BEFORE_KB))
+
+section "Final Report"
+
+echo "Removed targets: $REMOVED"
+echo "Failed targets: $FAILED"
+echo "Estimated cleanup: $(format_size "$TOTAL_KB")"
+echo "Actual available space change: $(format_size "$FREED_KB")"
+echo "Available space: $(format_size "$AFTER_KB")"
+
+echo ""
+df -h "$HOME"
+
+echo ""
+if [[ "$FAILED" -gt 0 ]]; then
+    printf "${YELLOW}Cleanup completed with errors.${NC}\n"
+    exit 1
+fi
+
+printf "${GREEN}Cleanup completed successfully.${NC}\n"
